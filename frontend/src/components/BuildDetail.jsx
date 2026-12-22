@@ -13,7 +13,12 @@ export default function BuildDetail() {
   const fetchBuild = async () => {
     try {
       const data = await getBuild(id);
-      setBuild(data);
+      // Don't let a slow response replace newer streamed logs.
+      setBuild(prev =>
+        prev && prev.id === data.id && prev.logs.length > data.logs.length
+          ? { ...data, logs: prev.logs }
+          : data
+      );
     } catch (err) {
       console.error(err);
     } finally {
@@ -30,10 +35,16 @@ export default function BuildDetail() {
     if (build && (build.status === 'running' || build.status === 'queued')) {
        ws = new WebSocket(`${wsUrl}/builds/${id}/logs`);
        ws.onmessage = (event) => {
-         setBuild(prev => ({
-           ...prev,
-           logs: (prev.logs || '') + event.data
-         }));
+         if (event.data === '__EOF__') return;
+         const { offset, text } = JSON.parse(event.data);
+         setBuild(prev => {
+           // Array.from counts characters the same way the server does.
+           const chars = Array.from(prev.logs || '');
+           // Missed some text: the 3s refresh will fill the gap.
+           if (offset > chars.length) return prev;
+           const end = chars.slice(offset + Array.from(text).length).join('');
+           return { ...prev, logs: chars.slice(0, offset).join('') + text + end };
+         });
        };
        ws.onclose = () => {
          fetchBuild(); // fetch final status

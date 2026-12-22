@@ -1,5 +1,8 @@
+import json
 import os
 import socket
+
+from sqlalchemy import func, update
 
 from .models import (
     SessionLocal,
@@ -8,7 +11,7 @@ from .models import (
 )
 
 from .docker_runner import run_in_docker
-from .queue import redis_conn
+from .queue import redis_conn, job_queue
 
 
 MAX_RETRIES = int(
@@ -17,29 +20,39 @@ MAX_RETRIES = int(
 
 
 def append_log(
-    db,
     build_id,
     line,
 ):
     """
     Save logs to PostgreSQL and publish them
     through Redis for WebSocket clients.
+
+    Uses its own session because it is also called
+    from the Docker log streaming thread.
     """
 
-    build = (
-        db.query(Build)
-        .filter(Build.id == build_id)
-        .first()
-    )
+    with SessionLocal() as db:
 
-    if build:
+        new_length = db.execute(
+            update(Build)
+            .where(Build.id == build_id)
+            .values(logs=Build.logs + line)
+            .returning(func.length(Build.logs))
+        ).scalar()
 
-        build.logs += line
         db.commit()
 
+    if new_length is None:
+        return
+
+    # "offset" is where this text starts in the full log,
+    # so the browser never shows the same text twice.
     redis_conn.publish(
         f"build-logs:{build_id}",
-        line
+        json.dumps({
+            "offset": new_length - len(line),
+            "text": line,
+        })
     )
 
 
@@ -70,7 +83,6 @@ def run_build(build_id: str):
         db.commit()
 
         append_log(
-            db,
             build_id,
             (
                 "\n========================================\n"
@@ -87,7 +99,6 @@ def run_build(build_id: str):
         )
 
         append_log(
-            db,
             build_id,
             (
                 f"Worker {worker_name} "
@@ -102,7 +113,6 @@ def run_build(build_id: str):
         def log_cb(line):
 
             append_log(
-                db,
                 build_id,
                 line,
             )
@@ -148,7 +158,6 @@ def run_build(build_id: str):
             db.commit()
 
             append_log(
-                db,
                 build_id,
                 (
                     "\n========================================\n"
@@ -169,7 +178,6 @@ def run_build(build_id: str):
             db.commit()
 
             append_log(
-                db,
                 build_id,
                 (
                     "\n========================================\n"
@@ -180,8 +188,6 @@ def run_build(build_id: str):
                     "========================================\n"
                 ),
             )
-
-            from .queue import job_queue
 
             job_queue.enqueue(
                 "app.worker.run_build",
@@ -202,7 +208,6 @@ def run_build(build_id: str):
             db.commit()
 
             append_log(
-                db,
                 build_id,
                 (
                     "\n========================================\n"
@@ -219,6 +224,8 @@ def run_build(build_id: str):
 
     except Exception as exc:
 
+        db.rollback()
+
         build = (
             db.query(Build)
             .filter(Build.id == build_id)
@@ -227,21 +234,38 @@ def run_build(build_id: str):
 
         if build:
 
+            append_log(
+                build_id,
+                f"\nInternal Error: {exc}\n",
+            )
+
+            # Internal errors (Docker daemon, image pull, etc.)
+            # get the same automatic retries as failed builds.
+            if (
+                build.status == "running"
+                and build.retry_count < MAX_RETRIES
+            ):
+
+                build.retry_count += 1
+                build.status = "queued"
+                db.commit()
+
+                append_log(
+                    build_id,
+                    f"Re-queuing build... "
+                    f"Retry {build.retry_count}/{MAX_RETRIES}\n",
+                )
+
+                job_queue.enqueue(
+                    "app.worker.run_build",
+                    build_id,
+                )
+
+                return
+
             build.status = "failed"
             build.finished_at = get_utc_now()
-
-            error_message = (
-                f"\nInternal Error: {str(exc)}\n"
-            )
-
-            build.logs += error_message
-
             db.commit()
-
-            redis_conn.publish(
-                f"build-logs:{build_id}",
-                error_message
-            )
 
             redis_conn.publish(
                 f"build-logs:{build_id}",

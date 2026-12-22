@@ -3,6 +3,7 @@ import shlex
 import threading
 
 import docker
+import requests
 
 from .detector import detect_python_project
 
@@ -174,6 +175,26 @@ for project_file in project_files:
     if project_directory in requirement_directories:
         continue
 
+    # Skip config-only files (for example, a pyproject.toml
+    # that only holds Black or Ruff settings).
+    content = project_file.read_text(
+        encoding="utf-8",
+        errors="ignore"
+    )
+
+    if (
+        project_file.name == "pyproject.toml"
+        and "[project]" not in content
+        and "[build-system]" not in content
+    ):
+        continue
+
+    if (
+        project_file.name == "setup.cfg"
+        and "[metadata]" not in content
+    ):
+        continue
+
     print(
         f"Found Python project: {project_file}",
         flush=True
@@ -329,107 +350,36 @@ if not has_tests:
 
 
 # =============================================================
-# TEST FRAMEWORK DETECTION
+# RUN TESTS
+#
+# pytest also runs unittest-style tests, and it finds tests in
+# subfolders that have no __init__.py.
 # =============================================================
 
-pytest_config = (
-    (ROOT / "pytest.ini").exists()
-    or (ROOT / "tox.ini").exists()
+print("", flush=True)
+print("=" * 50, flush=True)
+print("TEST SUITE DETECTED", flush=True)
+print("Runner: pytest", flush=True)
+print("=" * 50, flush=True)
+
+pytest_install = run_command(
+    "pip install pytest",
+    "TEST FRAMEWORK SETUP"
 )
 
-pyproject = ROOT / "pyproject.toml"
+if pytest_install != 0:
 
-if pyproject.exists():
-
-    try:
-
-        content = pyproject.read_text(
-            encoding="utf-8",
-            errors="ignore"
-        )
-
-        if (
-            "[tool.pytest" in content
-            or "pytest" in content.lower()
-        ):
-            pytest_config = True
-
-    except OSError:
-        pass
-
-
-pytest_usage = False
-
-for test_file in test_files:
-
-    try:
-
-        content = test_file.read_text(
-            encoding="utf-8",
-            errors="ignore"
-        )
-
-        if (
-            "import pytest" in content
-            or "from pytest" in content
-        ):
-
-            pytest_usage = True
-            break
-
-    except OSError:
-        continue
-
-
-# =============================================================
-# PYTEST
-# =============================================================
-
-if pytest_config or pytest_usage or has_tests_directory:
-
-    print("", flush=True)
-    print("=" * 50, flush=True)
-    print("TEST SUITE DETECTED", flush=True)
-    print("Framework: pytest", flush=True)
-    print("=" * 50, flush=True)
-
-    # Make sure pytest is available.
-    pytest_install = run_command(
-        "pip install pytest",
-        "TEST FRAMEWORK SETUP"
+    print(
+        "\nFailed to install pytest.",
+        flush=True
     )
 
-    if pytest_install != 0:
+    sys.exit(pytest_install)
 
-        print(
-            "\nFailed to install pytest.",
-            flush=True
-        )
-
-        sys.exit(pytest_install)
-
-    test_exit_code = run_command(
-        "python -m pytest -v",
-        "TEST EXECUTION"
-    )
-
-
-# =============================================================
-# UNITTEST
-# =============================================================
-
-else:
-
-    print("", flush=True)
-    print("=" * 50, flush=True)
-    print("TEST SUITE DETECTED", flush=True)
-    print("Framework: unittest", flush=True)
-    print("=" * 50, flush=True)
-
-    test_exit_code = run_command(
-        "python -m unittest discover -v",
-        "TEST EXECUTION"
-    )
+test_exit_code = run_command(
+    "python -m pytest -v",
+    "TEST EXECUTION"
+)
 
 
 # =============================================================
@@ -624,7 +574,10 @@ def run_in_docker(
 
             exit_code = result["StatusCode"]
 
-        except Exception as exc:
+        except (
+            requests.exceptions.ReadTimeout,
+            requests.exceptions.ConnectionError,
+        ) as exc:
 
             log_callback(
                 "\n========================================\n"
